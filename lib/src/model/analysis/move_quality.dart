@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:dartchess/dartchess.dart';
 import 'package:lichess_mobile/src/model/common/chess.dart';
 import 'package:lichess_mobile/src/model/common/eval.dart';
@@ -5,72 +7,30 @@ import 'package:lichess_mobile/src/model/common/node.dart';
 import 'package:lichess_mobile/src/model/common/uci.dart';
 import 'package:lichess_mobile/src/model/explorer/opening_explorer.dart';
 
-/// Winning chances loss at or above which a move is a blunder.
-const kMoveQualityBlunderThreshold = 0.24;
+// All winning-chance thresholds are fractions: 0.20 means 20 percentage points.
+const kMoveQualityBlunderLoss = 0.20;
+const kMoveQualityMistakeLoss = 0.10;
+const kMoveQualityInaccuracyLoss = 0.05;
+const kMoveQualityNearBestLoss = 0.02;
+const kMoveQualityStrongGap = 0.12;
+const kMoveQualityBrilliantMinAfter = 0.45;
+const kMoveQualityBrilliantMaxBefore = 0.93;
 
-/// Winning chances loss at or above which a move is a mistake.
-const kMoveQualityMistakeThreshold = 0.11;
-
-/// Winning chances loss at or above which a move is an inaccuracy.
-const kMoveQualityInaccuracyThreshold = 0.05;
-
-/// Winning chances loss below which a non-best move is excellent.
-const kMoveQualityExcellentThreshold = 0.03;
-
-/// Winning chances loss below which a non-best move is strong.
-const kMoveQualityStrongThreshold = 0.015;
-
-/// Winning chances at or above which a position is considered winning.
-const kMoveQualityWinningThreshold = 0.5;
-
-/// Minimum loss for a winning position thrown away to count as a missed win.
-const kMoveQualityMissedWinLossThreshold = 0.15;
-
-/// Gap between the best and second best move for a best move to be brilliant.
-const kMoveQualityBrilliantGapThreshold = 0.10;
-
-/// The quality of a move in game analysis.
-///
-/// Classified from the evaluations before and after the move, the best move
-/// suggested by the engine, and whether the move is known theory. The order
-/// of the values is roughly worst to best, except [MoveQuality.book] which is
-/// neutral: a theoretical move is shown instead of the good/best band it
-/// would otherwise fall in.
-enum MoveQuality() {
-  /// A move that loses a lot of winning chances (loss >= 0.24).
+enum MoveQuality {
   blunder,
-
-  /// A move that throws away a winning position without losing outright.
   missedWin,
-
-  /// A move that loses a significant amount (0.11 <= loss < 0.24).
   mistake,
-
-  /// A move that loses a small amount (0.05 <= loss < 0.11).
   inaccuracy,
-
-  /// A move played in master theory.
   book,
-
-  /// A move close to the best (0.03 <= loss < 0.05).
   good,
-
-  /// A move very close to the best (0.015 <= loss < 0.03).
   excellent,
-
-  /// A move essentially as good as the best, but not the engine's first choice.
   strong,
-
-  /// The engine's best move.
   best,
-
-  /// The only move that keeps or gains the advantage.
   brilliant;
 
-  /// English label, hardcoded until the feature is stable (see AGENTS.md).
   String get label => switch (this) {
     .blunder => 'Blunder',
-    .missedWin => 'Missed win',
+    .missedWin => 'Missed opportunity',
     .mistake => 'Mistake',
     .inaccuracy => 'Inaccuracy',
     .book => 'Book move',
@@ -81,226 +41,216 @@ enum MoveQuality() {
     .brilliant => 'Brilliant move',
   };
 
-  /// PGN annotation symbol for this quality.
   String get symbol => switch (this) {
     .blunder => '??',
-    .missedWin => '?',
+    .missedWin => 'X',
     .mistake => '?',
     .inaccuracy => '?!',
-    .book => '□',
-    .good => '!',
-    .excellent => '!',
+    .book => '',
+    .good => '',
+    .excellent => '',
     .strong => '!',
-    .best => '!',
+    .best => '',
     .brilliant => '!!',
   };
-
-  /// Numeric Annotation Glyph for this quality, when one exists.
-  int? get nag => switch (this) {
-    .blunder => 4,
-    .missedWin => null,
-    .mistake => 2,
-    .inaccuracy => 6,
-    .book => null,
-    .good => 1,
-    .excellent => 1,
-    .strong => 1,
-    .best => 1,
-    .brilliant => 3,
-  };
-
-  /// Maps a server judgment name (e.g. 'Blunder') to a quality, if known.
-  static MoveQuality? fromServerJudgmentName(String? name) {
-    if (name == null) return null;
-    return switch (name.toLowerCase()) {
-      'blunder' => MoveQuality.blunder,
-      'missed win' || 'missedwin' || 'missed opportunity' => MoveQuality.missedWin,
-      'mistake' => MoveQuality.mistake,
-      'inaccuracy' => MoveQuality.inaccuracy,
-      'book' || 'book move' || 'theoretical' || 'theory' => MoveQuality.book,
-      'good' || 'good move' => MoveQuality.good,
-      'excellent' || 'excellent move' => MoveQuality.excellent,
-      'strong' || 'strong move' => MoveQuality.strong,
-      'best' || 'best move' => MoveQuality.best,
-      'brilliant' || 'brilliant move' => MoveQuality.brilliant,
-      _ => null,
-    };
-  }
-
-  /// Maps unambiguous NAGs to a quality.
-  ///
-  /// NAG 1 ('!') is ambiguous between good/excellent/strong/best, so it maps
-  /// to null and the evaluation-based classification decides instead.
-  static MoveQuality? fromNags(Iterable<int>? nags) {
-    if (nags == null) return null;
-    for (final nag in nags) {
-      final quality = switch (nag) {
-        4 => MoveQuality.blunder,
-        2 => MoveQuality.mistake,
-        6 => MoveQuality.inaccuracy,
-        3 => MoveQuality.brilliant,
-        _ => null,
-      };
-      if (quality != null) return quality;
-    }
-    return null;
-  }
 }
 
-/// Whether [eval] carries a usable score.
-bool _hasEval(Eval? eval) => eval != null && (eval.cp != null || eval.mate != null);
+bool _hasEval(Eval? eval) {
+  if (eval == null || (eval is ClientEval && eval.pvs.isEmpty)) return false;
+  if (eval.mate == 0) return false;
+  return eval.cp != null || eval.mate != null;
+}
 
-/// Classifies a played move from the evaluations around it.
-///
-/// [evalBefore] is the evaluation of the position before the move and
-/// [evalAfter] the evaluation after it. Both may be local/cloud
-/// ([ClientEval], with principal variations) or server ([ExternalEval],
-/// score only). [moverSide] is the side that played [playedMove].
-///
-/// Returns null when there is not enough information to judge the move.
+/// Convert a white-perspective engine score to a probability for [side].
+/// A score of mate zero represents checkmate of the side to move and cannot be
+/// interpreted without the position, so callers must resolve terminal positions first.
+double moveQualityWinProbability({required int? cp, required int? mate, required Side side}) {
+  if (mate != null) {
+    final whiteWins = mate > 0;
+    return (side == Side.white) == whiteWins ? 1.0 : 0.0;
+  }
+  final povCp = (cp ?? 0) * (side == Side.white ? 1 : -1);
+  return 1 / (1 + math.exp(-0.00368208 * povCp));
+}
+
+double? moveQualityLoss(Eval? before, Eval? after, Side mover) {
+  if (!_hasEval(before) || !_hasEval(after)) return null;
+  final winBefore = moveQualityWinProbability(cp: before!.cp, mate: before.mate, side: mover);
+  final winAfter = moveQualityWinProbability(cp: after!.cp, mate: after.mate, side: mover);
+  return math.max(0.0, winBefore - winAfter);
+}
+
+/// Classify from engine scores only, except the explicit opening-book flag.
+/// [previousLoss] is the preceding opponent move's loss, in probability points.
+/// [positionBefore] and [positionAfter] are necessary for sacrifice/forced-move detection.
 MoveQuality? classifyMoveQuality({
   required Eval? evalBefore,
   required Eval? evalAfter,
   required Move playedMove,
   required Side moverSide,
+  Position? positionBefore,
+  Position? positionAfter,
+  double? previousLoss,
+  bool requiresPreviousLoss = false,
   bool isBookMove = false,
-  String? serverJudgmentName,
-  Iterable<int>? nags,
 }) {
-  final fromServer = MoveQuality.fromServerJudgmentName(serverJudgmentName);
-  if (fromServer != null) return fromServer;
+  if (isBookMove) return .book;
+  if (positionBefore != null && positionBefore.turn != moverSide) return null;
+  if (positionBefore != null &&
+      positionAfter != null &&
+      (!positionBefore.isLegal(playedMove) ||
+          positionBefore.play(playedMove).fen != positionAfter.fen)) {
+    return null;
+  }
+  if (positionBefore != null &&
+      evalBefore is ClientEval &&
+      evalBefore.position.fen != positionBefore.fen) {
+    return null;
+  }
+  if (positionAfter != null &&
+      evalAfter is ClientEval &&
+      evalAfter.position.fen != positionAfter.fen) {
+    return null;
+  }
+  final loss = moveQualityLoss(evalBefore, evalAfter, moverSide);
+  if (loss == null) return null;
 
-  final fromNag = MoveQuality.fromNags(nags);
-  if (fromNag != null) return fromNag;
+  if (loss > kMoveQualityBlunderLoss) return .blunder;
+  // Without the preceding score, a mistake cannot be distinguished from a missed opportunity.
+  if (loss > kMoveQualityInaccuracyLoss && requiresPreviousLoss && previousLoss == null) {
+    return null;
+  }
+  if (loss > kMoveQualityInaccuracyLoss &&
+      previousLoss != null &&
+      previousLoss > kMoveQualityMistakeLoss) {
+    return .missedWin;
+  }
+  if (loss > kMoveQualityMistakeLoss) return .mistake;
+  if (loss > kMoveQualityInaccuracyLoss) return .inaccuracy;
 
-  if (!_hasEval(evalBefore) || !_hasEval(evalAfter)) {
-    // A move found in the master database can be identified without an engine score.
-    return isBookMove ? MoveQuality.book : null;
+  final before = evalBefore!;
+  final after = evalAfter!;
+  final beforeWin = moveQualityWinProbability(cp: before.cp, mate: before.mate, side: moverSide);
+  final afterWin = moveQualityWinProbability(cp: after.cp, mate: after.mate, side: moverSide);
+  final bestMove = switch (before) {
+    ClientEval() => before.bestMove?.uci,
+    ExternalEval() => before.bestMove,
+  };
+  final isBest = bestMove != null && normalizeUci(bestMove) == normalizeUci(playedMove.uci);
+  final nearBest = loss < kMoveQualityNearBestLoss;
+
+  // Material and forced-move rules are meaningful for ordinary chess positions.
+  final ordinaryChess = positionBefore?.rule == Rule.chess && positionAfter?.rule == Rule.chess;
+  final canJudgeChoices = ordinaryChess && _hasMultipleLegalMoves(positionBefore!);
+  if (nearBest &&
+      canJudgeChoices &&
+      beforeWin < kMoveQualityBrilliantMaxBefore &&
+      afterWin > kMoveQualityBrilliantMinAfter &&
+      _isRealSacrifice(positionBefore!, positionAfter!, moverSide, after)) {
+    return .brilliant;
   }
 
-  final winBefore = evalBefore!.winningChances(moverSide);
-  final winAfter = evalAfter!.winningChances(moverSide);
-  final loss = winBefore - winAfter;
-
-  // A theoretical move is shown as such unless it is clearly bad.
-  if (isBookMove && loss < kMoveQualityMistakeThreshold) return .book;
-
-  // A winning position thrown away is a missed win, unless the position is
-  // now clearly losing by a huge margin, which is a blunder.
-  if (winBefore >= kMoveQualityWinningThreshold &&
-      winAfter < kMoveQualityWinningThreshold &&
-      loss >= kMoveQualityMissedWinLossThreshold) {
-    if (evalBefore.mate != null) return .missedWin;
-    if (loss < 0.35 || winAfter >= -0.2) return .missedWin;
-  }
-
-  if (loss >= kMoveQualityBlunderThreshold) return .blunder;
-  if (loss >= kMoveQualityMistakeThreshold) return .mistake;
-  if (loss >= kMoveQualityInaccuracyThreshold) return .inaccuracy;
-
-  // Good band: subdivide by whether the move is the engine's best.
-  final bestInfo = _bestMoveInfo(evalBefore, playedMove);
-  if (bestInfo.isBest == true) {
-    if (_isBrilliant(
-      evalAfter: evalAfter,
-      winBefore: winBefore,
-      winAfter: winAfter,
-      secondBestGap: bestInfo.secondBestGap,
-    )) {
-      return .brilliant;
+  if (nearBest && canJudgeChoices && before is ClientEval && before.pvs.length >= 2) {
+    final second = before.pvs[1];
+    if (second.mate != 0 &&
+        (second.cp != null || second.mate != null) &&
+        beforeWin - moveQualityWinProbability(cp: second.cp, mate: second.mate, side: moverSide) >
+            kMoveQualityStrongGap) {
+      return .strong;
     }
-    return .best;
   }
-  if (bestInfo.isBest == false) {
-    if (loss < kMoveQualityStrongThreshold) return .strong;
-    if (loss < kMoveQualityExcellentThreshold) return .excellent;
-    return .good;
-  }
-
-  // No principal variations (server eval): judge by loss alone.
-  if (loss < 0.02) return .excellent;
+  if (isBest) return .best;
+  if (loss < kMoveQualityNearBestLoss) return .excellent;
   return .good;
 }
 
-/// Whether [playedMove] is the best move of [evalBefore], and the gap to the
-/// second best move when known.
-({bool? isBest, double? secondBestGap}) _bestMoveInfo(Eval evalBefore, Move playedMove) {
-  if (evalBefore is! ClientEval) return (isBest: null, secondBestGap: null);
-  final bestMove = evalBefore.bestMove;
-  if (bestMove == null) return (isBest: null, secondBestGap: null);
-  final isBest = normalizeUci(playedMove.uci) == normalizeUci(bestMove.uci);
-  final bestMoves = evalBefore.bestMoves;
-  final secondBestGap = bestMoves.length >= 2
-      ? bestMoves[0].winningChances - bestMoves[1].winningChances
-      : null;
-  return (isBest: isBest, secondBestGap: secondBestGap);
+bool _hasMultipleLegalMoves(Position position) {
+  return position.legalMoves.values.fold<int>(0, (count, squares) => count + squares.size) > 1;
 }
 
-/// Whether a best move is brilliant: clearly better than the alternatives,
-/// or the only move that wins or does not lose.
-bool _isBrilliant({
-  required Eval evalAfter,
-  required double winBefore,
-  required double winAfter,
-  required double? secondBestGap,
-}) {
-  if (secondBestGap != null && secondBestGap >= kMoveQualityBrilliantGapThreshold) return true;
-  // The only move that turns a bad position into a winning one.
-  if (winBefore < 0.2 && winAfter > 0.4) return true;
-  // A short forced mate found from a non-winning position.
-  final mate = evalAfter.mate;
-  if (mate != null &&
-      mate.abs() <= 3 &&
-      winAfter > 0 &&
-      winBefore < kMoveQualityWinningThreshold) {
-    return true;
-  }
-  return false;
-}
-
-/// Classifies the move that leads to [branch], given the evaluation before it.
-MoveQuality? qualityForBranch({
-  required ViewBranch branch,
-  required Eval? evalBefore,
-  Eval? evalAfter,
-  bool isBookMove = false,
-}) {
-  evalAfter ??= branch.eval ?? branch.serverEval;
-  return classifyMoveQuality(
-    evalBefore: evalBefore,
-    evalAfter: evalAfter,
-    playedMove: branch.sanMove.move,
-    moverSide: branch.position.turn.opposite,
-    isBookMove: isBookMove,
-    nags: branch.nags,
+int _material(Position position, Side side) {
+  const values = {
+    Role.pawn: 1,
+    Role.knight: 3,
+    Role.bishop: 3,
+    Role.rook: 5,
+    Role.queen: 9,
+  };
+  return values.entries.fold<int>(
+    0,
+    (total, entry) => total + position.board.piecesOf(side, entry.key).size * entry.value,
   );
 }
 
-/// Classifies the move at [path] in [root], or null at the root position.
+/// Compare material before the move with the position 2–3 plies into the
+/// engine's principal variation after it. Require a net material deficit, not
+/// just a piece traded for an equivalent amount of opposing material.
+bool _isRealSacrifice(Position before, Position after, Side mover, Eval evalAfter) {
+  if (evalAfter is! ClientEval || evalAfter.pvs.isEmpty) return false;
+  final moves = evalAfter.pvs.first.moves;
+  if (moves.length < 2) return false;
+  var continuation = after;
+  for (final uci in moves.take(3)) {
+    final move = Move.parse(uci);
+    if (move == null || !continuation.isLegal(move)) return false;
+    continuation = continuation.play(move);
+  }
+  final ownLost = _material(before, mover) - _material(continuation, mover);
+  final opponentLost = _material(before, mover.opposite) - _material(continuation, mover.opposite);
+  return ownLost > 0 && ownLost > opponentLost;
+}
+
+/// A terminal position has a known score even when Stockfish supplies no PV.
+Eval? _terminalEval(Position position) {
+  final outcome = position.outcome;
+  if (outcome == null) return null;
+  return switch (outcome.winner) {
+    Side.white => const ExternalEval(cp: null, mate: 1),
+    Side.black => const ExternalEval(cp: null, mate: -1),
+    null => const ExternalEval(cp: 0, mate: null),
+  };
+}
+
+/// Classify the move at [path], never using NAGs or textual judgments as scores.
 MoveQuality? qualityForPath({
   required ViewRoot root,
   required UciPath path,
   Eval? parentEval,
   Eval? currentEval,
+  Eval? previousParentEval,
   bool isBookMove = false,
 }) {
   if (path.isEmpty) return null;
   final branches = root.branchesOn(path).toList();
   if (branches.length != path.size) return null;
   final branch = branches.last;
-  final parentBranch = branches.length >= 2 ? branches[branches.length - 2] : null;
-  final evalBefore = parentBranch != null
-      ? (parentBranch.eval ?? parentBranch.serverEval ?? parentEval)
-      : (root.eval ?? parentEval);
-  return qualityForBranch(
-    branch: branch,
-    evalBefore: evalBefore,
-    evalAfter: currentEval,
+  final parent = branches.length >= 2 ? branches[branches.length - 2] : null;
+  final beforePosition = parent?.position ?? root.position;
+  final before =
+      parent?.eval ?? (parent == null ? root.eval : null) ?? parentEval ?? parent?.serverEval;
+  final after = _terminalEval(branch.position) ?? currentEval ?? branch.eval ?? branch.serverEval;
+
+  double? previousLoss;
+  if (parent != null) {
+    final grandparent = branches.length >= 3 ? branches[branches.length - 3] : null;
+    final previousBefore = grandparent?.eval ?? grandparent?.serverEval ??
+        (grandparent == null ? root.eval : null) ?? previousParentEval;
+    previousLoss = moveQualityLoss(previousBefore, before, parent.position.turn.opposite);
+  }
+
+  return classifyMoveQuality(
+    evalBefore: before,
+    evalAfter: after,
+    playedMove: branch.sanMove.move,
+    moverSide: branch.position.turn.opposite,
+    positionBefore: beforePosition,
+    positionAfter: branch.position,
+    previousLoss: previousLoss,
+    requiresPreviousLoss: parent != null,
     isBookMove: isBookMove,
   );
 }
 
-/// Whether [playedMove] is played in the master database for [entry].
 bool isBookMoveFromExplorer(OpeningExplorerEntry? entry, Move playedMove) {
   if (entry == null) return false;
   final uci = normalizeUci(playedMove.uci);

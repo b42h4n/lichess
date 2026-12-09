@@ -56,7 +56,10 @@ final moveQualityBookProvider = FutureProvider.autoDispose.family<OpeningExplore
   (ref, fen) async {
     await ref.debounce(const Duration(milliseconds: 300));
     try {
-      final entry = await ref.read(openingExplorerRepositoryProvider).getMasterDatabase(fen);
+      final entry = await ref
+          .read(openingExplorerRepositoryProvider)
+          .getMasterDatabase(fen)
+          .timeout(const Duration(seconds: 3));
       if (ref.mounted) ref.cacheFor(const Duration(minutes: 5));
       return entry;
     } catch (_) {

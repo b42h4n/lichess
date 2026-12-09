@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:dartchess/dartchess.dart';
 import 'package:deep_pick/deep_pick.dart';
@@ -20,8 +21,11 @@ import 'package:lichess_mobile/src/network/socket.dart';
 import 'package:lichess_mobile/src/utils/json.dart';
 import 'package:lichess_mobile/src/utils/rate_limit.dart';
 import 'package:lichess_mobile/src/utils/riverpod.dart';
+import 'package:logging/logging.dart';
 
 export 'package:lichess_mobile/src/model/engine/evaluation_context.dart';
+
+final _logger = Logger('EngineEvaluationMixin');
 
 /// The debounce delay for requesting an eval.
 ///
@@ -35,6 +39,11 @@ const kRequestEvalDebounceDelay = Duration(milliseconds: 250);
 /// This is superior to the `kRequestEvalDebounceDelay` to avoid running the local engine too soon
 /// to get a chance to get the cloud eval first.
 const kLocalEngineAfterCloudEvalDelay = Duration(milliseconds: 600);
+
+/// Each missing neighbour is searched for at most this long before the selected position.
+const kMoveQualityNeighbourSearchTime = Duration(seconds: 4);
+
+enum _MoveQualityWorkResult { completed, canceled, engineError, timeout }
 
 /// Interface for Notifiers's State that uses [EngineEvaluationMixin].
 mixin EvaluationMixinState<State extends EvaluationMixinState<State>> {
@@ -104,6 +113,15 @@ mixin EngineEvaluationMixin<T extends EvaluationMixinState<T>> on AnyNotifier<As
 
   EngineEvaluationPrefState get evaluationPrefs => ref.read(engineEvaluationPreferencesProvider);
 
+  /// Minimum number of lines needed by the current analysis feature. This does not change
+  /// the user's preference for how many lines to display.
+  @protected
+  int get minimumEvaluationLines => 0;
+
+  /// Whether to fill missing positions needed to classify the selected move.
+  @protected
+  bool get evaluateMoveQualityLocally => false;
+
   EngineBudget get budget => ref.read(engineBudgetProvider);
 
   EngineEvaluationPreferences get _evaluationPreferencesNotifier =>
@@ -122,6 +140,15 @@ mixin EngineEvaluationMixin<T extends EvaluationMixinState<T>> on AnyNotifier<As
   /// emission (and retain the captured state) until then.
   StreamSubscription<EvalResult>? _engineEvalSubscription;
 
+  /// Cancels a pending sequence as soon as the user changes position or disables the engine.
+  Completer<void>? _moveQualityCancellation;
+
+  void _cancelMoveQualityEvaluation() {
+    final cancellation = _moveQualityCancellation;
+    _moveQualityCancellation = null;
+    if (cancellation != null && !cancellation.isCompleted) cancellation.complete();
+  }
+
   /// Called when a received evaluation is for the current path.
   ///
   /// If the evaluation string is the same for both the received and the current evaluation, the
@@ -132,6 +159,7 @@ mixin EngineEvaluationMixin<T extends EvaluationMixinState<T>> on AnyNotifier<As
   @override
   WhenComplete runBuild() {
     ref.onDispose(() {
+      _cancelMoveQualityEvaluation();
       _evalRequestDebounce.cancel();
       _localEngineAfterDelayDebounce.cancel();
       _engineEvalSubscription?.cancel();
@@ -168,6 +196,9 @@ mixin EngineEvaluationMixin<T extends EvaluationMixinState<T>> on AnyNotifier<As
   /// Toggles the engine evaluation on/off.
   @mustCallSuper
   Future<void> toggleEngine() async {
+    _cancelMoveQualityEvaluation();
+    _evalRequestDebounce.cancel();
+    _localEngineAfterDelayDebounce.cancel();
     await _evaluationPreferencesNotifier.toggle();
 
     if (state.requireValue.isEngineAvailable(evaluationPrefs)) {
@@ -230,6 +261,9 @@ mixin EngineEvaluationMixin<T extends EvaluationMixinState<T>> on AnyNotifier<As
   /// moves.
   @nonVirtual
   void requestEval({bool goDeeper = false}) {
+    _cancelMoveQualityEvaluation();
+    _evalRequestDebounce.cancel();
+    _localEngineAfterDelayDebounce.cancel();
     if (!state.requireValue.isEngineAvailable(evaluationPrefs)) return;
 
     final delayLocalEngine =
@@ -240,7 +274,17 @@ mixin EngineEvaluationMixin<T extends EvaluationMixinState<T>> on AnyNotifier<As
       _sendEvalGetEvent();
 
       if (!delayLocalEngine) {
-        _startEngineEval(goDeeper: goDeeper);
+        final current = state.requireValue;
+        if (evaluateMoveQualityLocally &&
+            !goDeeper &&
+            !current.engineInThreatMode &&
+            !current.currentPath.isEmpty) {
+          final cancellation = Completer<void>();
+          _moveQualityCancellation = cancellation;
+          unawaited(_evaluateMoveQualityPositions(current.currentPath, cancellation));
+        } else {
+          _startEngineEval(goDeeper: goDeeper);
+        }
       }
     });
 
@@ -248,6 +292,160 @@ mixin EngineEvaluationMixin<T extends EvaluationMixinState<T>> on AnyNotifier<As
       _localEngineAfterDelayDebounce(() {
         _startEngineEval(goDeeper: goDeeper);
       });
+    }
+  }
+
+  bool _qualityRequestIsCurrent(UciPath selectedPath, Completer<void> cancellation) {
+    return ref.mounted &&
+        !cancellation.isCompleted &&
+        identical(_moveQualityCancellation, cancellation) &&
+        state.hasValue &&
+        state.requireValue.currentPath == selectedPath &&
+        !state.requireValue.engineInThreatMode &&
+        state.requireValue.isEngineAvailable(evaluationPrefs);
+  }
+
+  /// Evaluate the position before the selected move, then the position before the opponent's
+  /// preceding move if it is missing. The selected position is evaluated last, so it remains
+  /// the position displayed by the regular engine UI.
+  Future<void> _evaluateMoveQualityPositions(
+    UciPath selectedPath,
+    Completer<void> cancellation,
+  ) async {
+    _engineEvalSubscription?.cancel();
+    final parentPath = selectedPath.penultimate;
+    final paths = <UciPath>[
+      parentPath,
+      if (selectedPath.size >= 2) parentPath.penultimate,
+    ];
+    for (var index = 0; index < paths.length; index++) {
+      if (!_qualityRequestIsCurrent(selectedPath, cancellation)) return;
+      final path = paths[index];
+      final node = positionTree.nodeAtOrNull(path);
+      if (node == null) return;
+      final cached = node.eval;
+      final hasScore = cached != null &&
+          cached.pvs.isNotEmpty &&
+          (cached.cp != null || (cached.mate != null && cached.mate != 0));
+      final legalMoveCount = node.position.legalMoves.values.fold<int>(
+        0,
+        (count, squares) => count + squares.size,
+      );
+      final hasLines = cached != null &&
+          (cached.pvs.length >= 2 || (node.position.rule == Rule.chess && legalMoveCount <= 1));
+      final hasServerScore = node is Branch &&
+          node.lichessAnalysisComments?.any((comment) => comment.eval != null) == true;
+      if (index == 0 ? (hasScore && hasLines) : (hasScore || hasServerScore)) continue;
+      if (node.position.isGameOver) continue;
+
+      final prefs = evaluationPrefs;
+      final searchTime = prefs.engineSearchTime < kMoveQualityNeighbourSearchTime
+          ? prefs.engineSearchTime
+          : kMoveQualityNeighbourSearchTime;
+      final work = EvalWork(
+        id: state.requireValue.evaluationContext.id,
+        variant: state.requireValue.evaluationContext.variant,
+        threads: budget.analysisThreads(prefs.numEngineCores),
+        path: path,
+        searchTime: searchTime,
+        multiPv: index == 0 ? 2 : 1,
+        threatMode: false,
+        initialPosition: state.requireValue.evaluationContext.initialPosition,
+        steps: positionTree.branchesOn(path).map(Step.fromNode).toIList(),
+      );
+      late final _MoveQualityWorkResult result;
+      try {
+        result = await _evaluateMoveQualityPosition(work, selectedPath, cancellation);
+      } catch (error, stackTrace) {
+        _logger.warning('Could not evaluate a neighbouring position', error, stackTrace);
+        if (_qualityRequestIsCurrent(selectedPath, cancellation)) {
+          _moveQualityCancellation = null;
+          _startEngineEval();
+        }
+        return;
+      }
+      if (!_qualityRequestIsCurrent(selectedPath, cancellation)) return;
+      if (result == _MoveQualityWorkResult.engineError || result == _MoveQualityWorkResult.canceled) {
+        return;
+      }
+      if (result == _MoveQualityWorkResult.timeout) break;
+    }
+    if (_qualityRequestIsCurrent(selectedPath, cancellation)) {
+      _moveQualityCancellation = null;
+      _startEngineEval();
+    }
+  }
+
+  /// Runs one bounded search using the same evaluator as the analysis screen. The subscriptions
+  /// are removed both on completion and on navigation, and delayed results are path-checked.
+  Future<_MoveQualityWorkResult> _evaluateMoveQualityPosition(
+    EvalWork work,
+    UciPath selectedPath,
+    Completer<void> cancellation,
+  ) async {
+    final evaluator = _evaluator;
+    final done = Completer<_MoveQualityWorkResult>();
+    Timer? finalResultTimer;
+    var updatedTree = false;
+    void finish(_MoveQualityWorkResult result) {
+      if (!done.isCompleted) done.complete(result);
+    }
+
+    final evalSub = evaluator.evalStream.listen((result) {
+      if (result.$1 != work || !_qualityRequestIsCurrent(selectedPath, cancellation)) return;
+      final eval = result.$2;
+      final node = positionTree.nodeAtOrNull(work.path!);
+      if (node == null || node.position.fen != eval.position.fen) return;
+      final previous = node.eval;
+      if (previous == null ||
+          (previous.pvs.length < work.multiPv && eval.pvs.length >= work.multiPv) ||
+          (eval.pvs.length >= previous.pvs.length && eval.depth >= previous.depth)) {
+        node.eval = eval;
+        updatedTree = true;
+      }
+    });
+    final completionSub = evaluator.completedWorkStream.listen((completed) {
+      if (completed != work) return;
+      // The last engine result may still be waiting in the evaluator's trailing throttle.
+      finalResultTimer?.cancel();
+      finalResultTimer = Timer(
+        kEngineEvalEmissionThrottleDelay + const Duration(milliseconds: 50),
+        () => finish(_MoveQualityWorkResult.completed),
+      );
+    });
+    final engineSub = ref.listen(positionEvaluatorProvider(state.requireValue.evaluationContext), (
+      _,
+      next,
+    ) {
+      if (next.engine?.hasError == true) finish(_MoveQualityWorkResult.engineError);
+    });
+    final timeout = Timer(
+      work.searchTime + const Duration(seconds: 25),
+      () => finish(_MoveQualityWorkResult.timeout),
+    );
+    try {
+      evaluator.evaluate(work);
+      if (ref.read(positionEvaluatorProvider(state.requireValue.evaluationContext)).engine?.hasError ==
+          true) {
+        finish(_MoveQualityWorkResult.engineError);
+      }
+      final result = await Future.any([
+        done.future,
+        cancellation.future.then((_) => _MoveQualityWorkResult.canceled),
+      ]);
+      if (result == _MoveQualityWorkResult.timeout && evaluator.currentWork == work) {
+        evaluator.stop();
+      }
+      if (updatedTree && _qualityRequestIsCurrent(selectedPath, cancellation)) {
+        onCurrentPathEvalChanged(false);
+      }
+      return result;
+    } finally {
+      timeout.cancel();
+      finalResultTimer?.cancel();
+      engineSub.close();
+      await evalSub.cancel();
+      await completionSub.cancel();
     }
   }
 
@@ -260,6 +458,7 @@ mixin EngineEvaluationMixin<T extends EvaluationMixinState<T>> on AnyNotifier<As
   }
 
   void _handleEvalHitEvent(SocketEvent event) {
+    if (!ref.mounted || !state.requireValue.isEngineAvailable(evaluationPrefs)) return;
     final path = pick(event.data, 'path').asUciPathOrThrow();
     final nodes = pick(event.data, 'knodes').asIntOrThrow() * 1000;
     final depth = pick(event.data, 'depth').asIntOrThrow();
@@ -277,7 +476,13 @@ mixin EngineEvaluationMixin<T extends EvaluationMixinState<T>> on AnyNotifier<As
     bool isSameEvalString = true;
     positionTree.updateAt(path, (node) {
       final eval = CloudEval(depth: depth, nodes: nodes, pvs: pvs, position: node.position);
-      final nodeDepth = node.eval?.depth;
+      final existing = node.eval;
+      if (existing != null &&
+          existing.pvs.length >= minimumEvaluationLines &&
+          pvs.length < minimumEvaluationLines) {
+        return;
+      }
+      final nodeDepth = existing?.depth;
       if (nodeDepth != null && nodeDepth >= depth) {
         // don't override the local eval if it's deeper than the cloud eval
         return;
@@ -322,7 +527,7 @@ mixin EngineEvaluationMixin<T extends EvaluationMixinState<T>> on AnyNotifier<As
     if (!_canCloudEval()) return;
     final curPosition = state.requireValue.currentPosition;
     if (curPosition == null) return;
-    final numEvalLines = evaluationPrefs.numEvalLines;
+    final numEvalLines = math.max(evaluationPrefs.numEvalLines, minimumEvaluationLines);
 
     socketClient?.send('evalGet', {
       'fen': curPosition.fen,
@@ -345,25 +550,36 @@ mixin EngineEvaluationMixin<T extends EvaluationMixinState<T>> on AnyNotifier<As
       threads: budget.analysisThreads(evaluationPrefs.numEngineCores),
       path: curState.currentPath,
       searchTime: searchTime,
-      multiPv: evaluationPrefs.numEvalLines,
+      multiPv: math.max(evaluationPrefs.numEvalLines, minimumEvaluationLines),
       threatMode: curState.engineInThreatMode,
       isDeeper: goDeeper ? true : null,
       initialPosition: curState.evaluationContext.initialPosition,
       steps: positionTree.branchesOn(curState.currentPath).map(Step.fromNode).toIList(),
     );
 
-    if (!work.threatMode && _evaluator.currentWork?.threatMode != true) {
+    _engineEvalSubscription?.cancel();
+    _engineEvalSubscription = null;
+    final cachedEval = work.evalCache;
+    final hasEnoughLines = cachedEval == null ||
+        cachedEval.pvs.length >= work.multiPv ||
+        (work.position.rule == Rule.chess &&
+            work.position.legalMoves.values.fold<int>(
+                  0,
+                  (count, squares) => count + squares.size,
+                ) <=
+                1);
+    if (!work.threatMode && _evaluator.currentWork?.threatMode != true && hasEnoughLines) {
       // If we have an already good enough eval in cache, skip the evaluation
       switch (work.evalCache) {
         case final LocalEval localEval when localEval.searchTime >= work.searchTime:
         case CloudEval _ when goDeeper == false:
+          _evaluator.presentCachedWork(work);
           return;
         case _:
           break;
       }
     }
 
-    _engineEvalSubscription?.cancel();
     _engineEvalSubscription = _evaluator.evaluate(work).listen((event) {
       if (curState.engineInThreatMode) {
         return;
@@ -379,19 +595,26 @@ mixin EngineEvaluationMixin<T extends EvaluationMixinState<T>> on AnyNotifier<As
           if (nodeEval.depth >= eval.depth &&
               evalWork.isDeeper != true &&
               evalWork.searchTime != kMaxEngineSearchTime) {
-            final targetTime = evalWork.searchTime;
-            final evalSearchTime = eval.searchTime;
-            final likelyNodes =
-                ((targetTime.inMilliseconds * eval.nodes) / evalSearchTime.inMilliseconds).round();
-            // if the cloud eval is likely better, stop the local engine
-            // nps varies with positional complexity so this is rough, but save planet earth
-            if (likelyNodes < nodeEval.nodes) {
-              _evaluator.stop();
+            if (nodeEval.pvs.length < evalWork.multiPv) {
+              // Keep the cloud score until the local search has all requested lines, but do not
+              // stop that search: the missing line is needed for move-quality classification.
+              if (eval.pvs.length < evalWork.multiPv) return;
+            } else {
+              final targetTime = evalWork.searchTime;
+              final evalSearchTime = eval.searchTime;
+              final likelyNodes =
+                  ((targetTime.inMilliseconds * eval.nodes) / evalSearchTime.inMilliseconds).round();
+              // if the cloud eval is likely better, stop the local engine
+              // nps varies with positional complexity so this is rough, but save planet earth
+              if (likelyNodes < nodeEval.nodes) {
+                _evaluator.stop();
+              }
+              return;
             }
-            return;
           }
         } else if (nodeEval is LocalEval) {
-          if (nodeEval.isBetter(eval)) {
+          if (nodeEval.isBetter(eval) &&
+              (nodeEval.pvs.length >= evalWork.multiPv || eval.pvs.length < evalWork.multiPv)) {
             return;
           }
         }
