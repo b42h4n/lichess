@@ -101,7 +101,7 @@ enum MoveQuality() {
     .missedWin => null,
     .mistake => 2,
     .inaccuracy => 6,
-    .book => 8,
+    .book => null,
     .good => 1,
     .excellent => 1,
     .strong => 1,
@@ -139,7 +139,6 @@ enum MoveQuality() {
         2 => MoveQuality.mistake,
         6 => MoveQuality.inaccuracy,
         3 => MoveQuality.brilliant,
-        8 => MoveQuality.book,
         _ => null,
       };
       if (quality != null) return quality;
@@ -174,7 +173,10 @@ MoveQuality? classifyMoveQuality({
   final fromNag = MoveQuality.fromNags(nags);
   if (fromNag != null) return fromNag;
 
-  if (!_hasEval(evalBefore) || !_hasEval(evalAfter)) return null;
+  if (!_hasEval(evalBefore) || !_hasEval(evalAfter)) {
+    // A move found in the master database can be identified without an engine score.
+    return isBookMove ? MoveQuality.book : null;
+  }
 
   final winBefore = evalBefore!.winningChances(moverSide);
   final winAfter = evalAfter!.winningChances(moverSide);
@@ -247,7 +249,10 @@ bool _isBrilliant({
   if (winBefore < 0.2 && winAfter > 0.4) return true;
   // A short forced mate found from a non-winning position.
   final mate = evalAfter.mate;
-  if (mate != null && mate.abs() <= 3 && winBefore < kMoveQualityWinningThreshold) {
+  if (mate != null &&
+      mate.abs() <= 3 &&
+      winAfter > 0 &&
+      winBefore < kMoveQualityWinningThreshold) {
     return true;
   }
   return false;
@@ -257,9 +262,10 @@ bool _isBrilliant({
 MoveQuality? qualityForBranch({
   required ViewBranch branch,
   required Eval? evalBefore,
+  Eval? evalAfter,
   bool isBookMove = false,
 }) {
-  final evalAfter = branch.eval ?? branch.serverEval;
+  evalAfter ??= branch.eval ?? branch.serverEval;
   return classifyMoveQuality(
     evalBefore: evalBefore,
     evalAfter: evalAfter,
@@ -274,17 +280,24 @@ MoveQuality? qualityForBranch({
 MoveQuality? qualityForPath({
   required ViewRoot root,
   required UciPath path,
+  Eval? parentEval,
+  Eval? currentEval,
   bool isBookMove = false,
 }) {
   if (path.isEmpty) return null;
   final branches = root.branchesOn(path).toList();
-  if (branches.isEmpty) return null;
+  if (branches.length != path.size) return null;
   final branch = branches.last;
   final parentBranch = branches.length >= 2 ? branches[branches.length - 2] : null;
   final evalBefore = parentBranch != null
-      ? (parentBranch.eval ?? parentBranch.serverEval)
-      : root.eval;
-  return qualityForBranch(branch: branch, evalBefore: evalBefore, isBookMove: isBookMove);
+      ? (parentBranch.eval ?? parentBranch.serverEval ?? parentEval)
+      : (root.eval ?? parentEval);
+  return qualityForBranch(
+    branch: branch,
+    evalBefore: evalBefore,
+    evalAfter: currentEval,
+    isBookMove: isBookMove,
+  );
 }
 
 /// Whether [playedMove] is played in the master database for [entry].

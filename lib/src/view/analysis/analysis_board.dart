@@ -47,6 +47,9 @@ abstract class AnalysisBoardState<
   /// Whether the annotations should be shown on the board.
   bool get showAnnotations;
 
+  /// Move quality is independent of server-side annotations.
+  bool get showMoveQuality => showAnnotations;
+
   /// Override this to hide the best move arrow in certain states, even if enabled in [analysisPrefs].
   bool get hideBestMoveArrow => false;
 
@@ -245,11 +248,18 @@ abstract class AnalysisBoardState<
               : {sanMove.move.to: annotation})
         : const <Square, Annotation>{};
 
-    final qualityBadge = showAnnotations && analysisState.analysisRoot != null
-        ? MoveQualityBadgeForPosition(
-            root: analysisState.analysisRoot!,
-            currentPath: analysisState.currentPath,
-            variant: analysisState.variant,
+    final qualityBadge = showMoveQuality && analysisState.analysisRoot != null
+        ? IgnorePointer(
+            child: MoveQualityBadgeForPosition(
+              root: analysisState.analysisRoot!,
+              currentPath: analysisState.currentPath,
+              variant: analysisState.variant,
+              currentEval: currentNode.eval,
+              filters: engineEvaluationFilters,
+              allowCloudEvaluation: analysisState.isEngineAvailable(
+                ref.watch(engineEvaluationPreferencesProvider),
+              ),
+            ),
           )
         : null;
 
