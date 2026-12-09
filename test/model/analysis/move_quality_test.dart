@@ -3,6 +3,8 @@ import 'package:fast_immutable_collections/fast_immutable_collections.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lichess_mobile/src/model/analysis/move_quality.dart';
 import 'package:lichess_mobile/src/model/common/eval.dart';
+import 'package:lichess_mobile/src/model/common/node.dart';
+import 'package:lichess_mobile/src/model/common/uci.dart';
 
 void main() {
   group('classifyMoveQuality', () {
@@ -108,6 +110,23 @@ void main() {
         ),
         MoveQuality.missedWin,
       );
+    });
+
+    test('recognizes a book move even without engine scores', () {
+      expect(
+        classifyMoveQuality(
+          evalBefore: null,
+          evalAfter: null,
+          playedMove: e4,
+          moverSide: Side.white,
+          isBookMove: true,
+        ),
+        MoveQuality.book,
+      );
+    });
+
+    test('NAG 8 is not a book move', () {
+      expect(MoveQuality.fromNags([8]), isNull);
     });
 
     test('prefers book over the good band', () {
@@ -230,6 +249,35 @@ void main() {
           moverSide: Side.white,
         ),
         MoveQuality.strong,
+      );
+    });
+  });
+
+  group('qualityForPath', () {
+    test('uses fresh current and parent evaluations when the tree snapshot has none', () {
+      final root = Root.fromPgnMoves('e4 e5').view;
+      final path = UciPath.fromUciMoves(['e2e4', 'e7e5']);
+      expect(
+        qualityForPath(
+          root: root,
+          path: path,
+          parentEval: const ExternalEval(cp: 20, mate: null),
+          currentEval: const ExternalEval(cp: 20, mate: null),
+        ),
+        MoveQuality.excellent,
+      );
+    });
+
+    test('does not classify a partial or root path', () {
+      final root = Root.fromPgnMoves('e4').view;
+      expect(qualityForPath(root: root, path: UciPath.empty, isBookMove: true), isNull);
+      expect(
+        qualityForPath(
+          root: root,
+          path: UciPath.fromUciMoves(['e2e4', 'e7e5']),
+          isBookMove: true,
+        ),
+        isNull,
       );
     });
   });

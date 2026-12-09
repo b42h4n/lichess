@@ -51,6 +51,9 @@ class _GameAnalysisBoardState()
       analysisPrefs.showAnnotations;
 
   @override
+  bool get showMoveQuality => analysisState.isComputerAnalysisAllowed;
+
+  @override
   void onUserMove(Move move) => ref
       .read(analysisControllerProvider(widget.options).notifier)
       .onUserMove(move, shouldReplace: widget.shouldReplaceChildOnUserMove);
