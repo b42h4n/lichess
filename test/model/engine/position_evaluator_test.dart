@@ -95,6 +95,7 @@ EvalWork makeWork({
   Variant variant = Variant.standard,
   Duration searchTime = const Duration(seconds: 1),
   Position? initialPosition,
+  int multiPv = 1,
 }) {
   return EvalWork(
     id: id ?? const StringId('test'),
@@ -102,7 +103,7 @@ EvalWork makeWork({
     threads: 1,
     path: path ?? UciPath.empty,
     searchTime: searchTime,
-    multiPv: 1,
+    multiPv: multiPv,
     initialPosition: initialPosition ?? Chess.initial,
     steps: const IListConst<Step>([]),
     threatMode: false,
@@ -1251,6 +1252,26 @@ void main() {
   });
 
   group('PositionEvaluator throttle behavior', () {
+    test('completion can precede the final throttled evaluation', () async {
+      fakeEngine = MultiPvEngine();
+      final container = await makeContainer();
+
+      fakeAsync((async) {
+        final service = readEvaluator(container);
+        final evaluations = <EvalResult>[];
+        final completions = <EvalWork>[];
+        service.evalStream.listen(evaluations.add);
+        service.completedWorkStream.listen(completions.add);
+        final work = makeWork(multiPv: 2, searchTime: const Duration(seconds: 4));
+        service.evaluate(work);
+        async.elapse(const Duration(milliseconds: 50));
+        expect(completions, [work]);
+        expect(evaluations.last.$2.pvs.length, 1);
+        async.elapse(kEngineEvalEmissionThrottleDelay);
+        expect(evaluations.last.$2.pvs.length, greaterThanOrEqualTo(2));
+      });
+    });
+
     test('first eval event is emitted immediately without throttle delay', () async {
       final throttleStockfish = ThrottleTestEngine();
       fakeEngine = throttleStockfish;

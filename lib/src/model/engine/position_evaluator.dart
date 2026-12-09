@@ -203,6 +203,11 @@ class PositionEvaluator(
   EvalResult? _pendingEvalResult;
 
   final _evalController = StreamController<EvalResult>.broadcast();
+  final _completedWorkController = StreamController<EvalWork>.broadcast();
+
+  /// Searches that finished while still being the evaluator's current work.
+  /// A replaced search is not reported as a completion of the replacement.
+  Stream<EvalWork> get completedWorkStream => _completedWorkController.stream;
 
   /// Stream of evaluation results tagged with their [EvalWork].
   ///
@@ -220,8 +225,8 @@ class PositionEvaluator(
   ///
   /// This will stop any current evaluation and start a new one. Last caller wins.
   ///
-  /// Returns a [Stream] of [EvalResult]s for this work only. The stream completes when the
-  /// evaluation finishes or is replaced by another request.
+  /// Returns a filtered view of [evalStream] for this work. The caller must cancel its
+  /// subscription; the shared stream closes only when this evaluator is disposed.
   Stream<EvalResult> evaluate(EvalWork work) {
     // reset eval is needed to avoid showing a stale eval from a previous work in a different position
     _setEval(null);
@@ -239,6 +244,20 @@ class PositionEvaluator(
 
   /// The work being evaluated, if any.
   EvalWork? get currentWork => state.currentWork;
+
+  /// Return the UI to a cached position without starting a redundant search.
+  /// Any search for the previously displayed position is stopped first.
+  void presentCachedWork(EvalWork work) {
+    if (state.currentWork == work) return;
+    _currentSearch?.stop();
+    _currentSearch = null;
+    _cancelEvalThrottle();
+    _currentEval = null;
+    _accumulatingFor = null;
+    _setEvalWork(work);
+    final cached = work.evalCache;
+    _setEval(cached is LocalEval ? cached : null);
+  }
 
   /// Stops the current evaluation.
   ///
@@ -604,9 +623,16 @@ class PositionEvaluator(
   }
 
   void _onEvalSearchDone(EvalWork work, Search search) {
-    if (!identical(_accumulatingFor, search)) return;
-    // The engine's last word on this position, which the throttle may otherwise have swallowed.
-    if (_currentEval case final eval?) _onEvalResult((work, eval));
+    if (identical(_accumulatingFor, search)) {
+      // The engine's last word on this position, which the throttle may otherwise have swallowed.
+      if (_currentEval case final eval?) _onEvalResult((work, eval));
+    }
+    if (ref.mounted &&
+        identical(_currentSearch, search) &&
+        state.currentWork == work &&
+        !_completedWorkController.isClosed) {
+      _completedWorkController.add(work);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -735,6 +761,7 @@ class PositionEvaluator(
     _cancelEvalThrottle();
     _releaseEngine();
     _evalController.close();
+    _completedWorkController.close();
   }
 }
 

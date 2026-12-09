@@ -147,6 +147,13 @@ class AnalysisController(final AnalysisOptions options)
   @protected
   Root get positionTree => _root;
 
+  // Move-quality classification needs the second line, even when the user displays fewer lines.
+  @override
+  int get minimumEvaluationLines => 2;
+
+  @override
+  bool get evaluateMoveQualityLocally => true;
+
   GameRepository get _gameRepository => ref.read(gameRepositoryProvider);
 
   @override
@@ -690,10 +697,10 @@ class AnalysisController(final AnalysisOptions options)
       });
     }
 
-    // root view is only used to display move list, so we need to
-    // recompute the root view only when the nodelist length changes
-    // or a variation is hidden/shown
-    final rootView = shouldForceShowVariation || shouldRecomputeRootView || pathWasExpanded
+    // Refresh the snapshot on navigation as well: move quality uses the previous position's
+    // latest evaluation and principal variations, not just the displayed evaluation string.
+    final rootView =
+        shouldForceShowVariation || shouldRecomputeRootView || pathWasExpanded || pathChange
         ? _root.view
         : curState.root;
 

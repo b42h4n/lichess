@@ -238,7 +238,7 @@ abstract class AnalysisBoardState<
     final boardPrefs = ref.watch(boardPreferencesProvider);
 
     final currentNode = analysisState.currentNode;
-    final annotation = showAnnotations ? makeAnnotation(currentNode.nags) : null;
+    final annotation = showAnnotations && !showMoveQuality ? makeAnnotation(currentNode.nags) : null;
     final sanMove = currentNode.sanMove;
 
     final externalShapes = {..._bestMoveShapes(boardPrefs.pieceSet.assets), ...extraShapes.unlock};
@@ -248,16 +248,36 @@ abstract class AnalysisBoardState<
               : {sanMove.move.to: annotation})
         : const <Square, Annotation>{};
 
-    final qualityBadge = showMoveQuality && analysisState.analysisRoot != null
-        ? IgnorePointer(
-            child: MoveQualityBadgeForPosition(
-              root: analysisState.analysisRoot!,
-              currentPath: analysisState.currentPath,
-              variant: analysisState.variant,
-              currentEval: currentNode.eval,
-              filters: engineEvaluationFilters,
-              allowCloudEvaluation: analysisState.isEngineAvailable(
-                ref.watch(engineEvaluationPreferencesProvider),
+    final destination = sanMove == null
+        ? null
+        : sanMove.isCastles && altCastles.containsKey(sanMove.move.uci)
+        ? Move.parse(altCastles[sanMove.move.uci]!)!.to
+        : sanMove.move.to;
+    final squareSize = widget.boardSize / 8;
+    final badgeSize = math.min(24.0, squareSize * 0.42);
+    final badgeOffset = destination == null
+        ? Offset.zero
+        : moveQualityBadgeOffset(
+            square: destination,
+            orientation: analysisState.pov,
+            boardSize: widget.boardSize,
+            badgeSize: badgeSize,
+          );
+    final qualityBadge = showMoveQuality && analysisState.analysisRoot != null && destination != null
+        ? Positioned(
+            left: badgeOffset.dx,
+            top: badgeOffset.dy,
+            child: IgnorePointer(
+              child: MoveQualityBadgeForPosition(
+                root: analysisState.analysisRoot!,
+                currentPath: analysisState.currentPath,
+                variant: analysisState.variant,
+                currentEval: currentNode.eval,
+                filters: engineEvaluationFilters,
+                allowCloudEvaluation: analysisState.isEngineAvailable(
+                  ref.watch(engineEvaluationPreferencesProvider),
+                ),
+                badgeSize: badgeSize,
               ),
             ),
           )
@@ -287,7 +307,7 @@ abstract class AnalysisBoardState<
                   ),
             ),
           ),
-          if (qualityBadge != null) Positioned(top: 8.0, right: 8.0, child: qualityBadge),
+          if (qualityBadge != null) qualityBadge,
         ],
       );
     }
@@ -312,7 +332,7 @@ abstract class AnalysisBoardState<
               ),
           annotations: boardAnnotations,
         ),
-        if (qualityBadge != null) Positioned(top: 8.0, right: 8.0, child: qualityBadge),
+        if (qualityBadge != null) qualityBadge,
       ],
     );
   }
